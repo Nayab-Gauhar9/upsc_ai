@@ -3,17 +3,15 @@ from typing import Optional
 from src.celery.llm_rotator import execute_with_key_failover
 from src.analyser.study_llm import UPSCStudySynthesizer
 from src.storage.minio_client import MinIOStorage
-from src.services.telegram_notifier import TelegramSmartNotesNotifier
 from src.classifiers.taxonomy import CHAPTER_BY_TITLE, is_valid_chapter, get_chapter_title
 
 
 class StudySynthesisPipeline:
-    """Pipeline to synthesize in-depth UPSC study intelligence, persist to R2, and broadcast via Telegram."""
+    """Pipeline to synthesize in-depth UPSC study intelligence and persist to R2."""
 
     def __init__(self):
         self.storage = MinIOStorage()
         self.synthesizer = UPSCStudySynthesizer()
-        self.notifier = TelegramSmartNotesNotifier()
 
     def _normalize_chapter(self, raw_chapter: str) -> str:
         """Ensures the chapter strictly maps to canonical taxonomy.py titles."""
@@ -53,11 +51,10 @@ class StudySynthesisPipeline:
         self,
         limit: Optional[int] = None,
         delay_between_calls: float = 15.0,
-        broadcast_telegram: bool = True
     ):
         """
         Scans 'pib/classified/' folders, generates deep UPSC smart notes,
-        saves to R2, and broadcasts Telegram capsules with deep links and polls.
+        and saves them to R2.
         """
         processed = 0
         synthesized = 0
@@ -145,21 +142,6 @@ class StudySynthesisPipeline:
                 print(f"    Backward Links: {len(study_result.backward_linkages)} linkages")
                 print(f"    Prelims Points: {len(study_result.prelims_practice_points)} items")
 
-                # 3. Publish Telegram capsule + quiz
-                if broadcast_telegram:
-                    print(f" -> [TELEGRAM] Broadcasting note and quiz to Telegram...")
-                    sent = self.notifier.broadcast_note_and_quiz(
-                        study_intelligence=study_result,
-                        chapter=chapter_name,
-                        topic=topic,
-                        prid=prid,
-                        object_key=saved_path
-                    )
-                    if sent:
-                        print("    [TELEGRAM SUCCESS] Capsule post and Quiz Poll published!")
-                    else:
-                        print("    [TELEGRAM WARNING] Notification partially or completely failed.")
-
                 print(f" -> Pausing for {delay_between_calls}s before next article...")
                 time.sleep(delay_between_calls)
 
@@ -170,7 +152,7 @@ class StudySynthesisPipeline:
         print(f" STUDY SYNTHESIS PIPELINE SUMMARY")
         print(f" Total Checked               : {processed}")
         print(f" Skipped (Already Generated) : {skipped}")
-        print(f" Newly Synthesized & Alerted : {synthesized}")
+        print(f" Newly Synthesized           : {synthesized}")
         print(f"==================================================")
 
         return {

@@ -1,11 +1,11 @@
 from datetime import datetime, timezone
 import time
-from datetime import datetime, timezone
+
 from src.collectors.pib_rss import fetch_rss, parse_rss
 from src.collectors.pib_article import collect_article
 from src.processors.normalize_validate import (
     normalize_record,
-    validate_record
+    validate_record,
 )
 from src.storage.minio_client import MinIOStorage
 from src.database.models import IngestionRun
@@ -25,7 +25,7 @@ def run_pib_ingestion(limit=None):
         "collection": 0,
         "validation": 0,
         "storage": 0,
-        "unexpected": 0
+        "unexpected": 0,
     }
 
     db = SessionLocal()
@@ -75,7 +75,12 @@ def run_pib_ingestion(limit=None):
 
             try:
 
-                record = collect_article(prid, fallback_title=item.get("title"))
+                record = collect_article(
+                    prid,
+                    fallback_title=item.get("title"),
+                    fallback_pub_date=item.get("pub_date"),
+                    fallback_text=item.get("description"),
+                )
 
                 if record is None:
                     failed += 1
@@ -158,7 +163,7 @@ def run_pib_ingestion(limit=None):
             "uploaded": uploaded,
             "already_exists": already_exists,
             "failed": failed,
-            "failure_types": failure_types
+            "failure_types": failure_types,
         }
 
         run.completed_at = datetime.now(timezone.utc)
@@ -200,4 +205,3 @@ def run_pib_ingestion(limit=None):
 if __name__ == "__main__":
     report = run_pib_ingestion()
     print("\nREPORT:", report)
-
