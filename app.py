@@ -866,6 +866,169 @@ async def study_laxmikanth_chapter(request: Request, payload: ChapterStudyReques
     set_cached_json(cache_key, result, ex_seconds=2592000)
     return {"status": "success", "source": "minio_store", **result}
 
+from datetime import timezone, timedelta
+
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def _resolve_ca_note_ist(raw_data: dict, obj_last_modified) -> datetime:
+    """Resolve note timestamp in IST, falling back to object last_modified if generated_at is absent or pre-2026."""
+    min_valid_year = 2026
+    for field in ("last_manually_edited_at", "generated_at"):
+        val = raw_data.get(field) if isinstance(raw_data, dict) else None
+        if val:
+            try:
+                dt = datetime.fromisoformat(str(val).replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                dt_ist = dt.astimezone(IST)
+                if field == "last_manually_edited_at" or dt_ist.year >= min_valid_year:
+                    return dt_ist
+            except Exception:
+                pass
+
+    if obj_last_modified:
+        if isinstance(obj_last_modified, datetime):
+            dt = obj_last_modified
+        else:
+            try:
+                dt = datetime.fromisoformat(str(obj_last_modified).replace("Z", "+00:00"))
+            except Exception:
+                dt = datetime.now(IST)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(IST)
+
+    return datetime.now(IST)
+
+
+@app.get("/api/current-affairs/feed")
+def get_ca_timeline_feed(
+    response: Response,
+    chapter: Optional[str] = Query(None, description="Optional chapter filter"),
+    limit_per_bucket: int = Query(50, ge=1, le=200),
+):
+    """
+    Groups PIB smart notes into Today, Past 7 Days (Weekly), and Earlier in IST
+    while preserving a consistent note payload structure.
+    """
+    start_time = time.perf_counter()
+    clean_chapter = chapter.strip("/") if chapter and chapter.strip() not in ("", "All") else "all"
+    cache_key = f"ca:feed:v1:{clean_chapter}:l={limit_per_bucket}"
+
+    cached = get_cached_json(cache_key)
+    if cached:
+        duration_ms = (time.perf_counter() - start_time) * 1000
+        response.headers["Cache-Control"] = "public, max-age=120, s-maxage=300, stale-while-revalidate=60"
+        response.headers["X-Cache"] = "HIT"
+        response.headers["X-Response-Time"] = f"{duration_ms:.2f}ms"
+        return cached
+
+    try:
+        prefix = SMART_NOTES_PREFIX if clean_chapter == "all" else f"{SMART_NOTES_PREFIX}{clean_chapter}/"
+        raw_objects = list(storage.client.list_objects(storage.bucket, prefix=prefix, recursive=True))
+
+        now_ist = datetime.now(IST)
+        today_ist = now_ist.date()
+        seven_days_ago_ist = today_ist - timedelta(days=7)
+
+        deduped_by_prid = {}
+
+        for obj in raw_objects:
+            key = getattr(obj, "object_name", None) or getattr(obj, "key", "")
+            if not key or key.endswith("/") or not key.endswith(".json") or "smart_notes_" not in key:
+                continue
+
+            parts = key.split("/")
+            ch_name = parts[2] if len(parts) >= 5 else "General"
+            tp_name = parts[3] if len(parts) >= 5 else "Current Affairs"
+            filename = parts[-1]
+            prid = filename.replace("smart_notes_", "").replace(".json", "")
+
+            real_title = f"PIB Release #{prid}"
+            summary_preview = ""
+            data = {}
+            try:
+                loaded = storage.get_json(key)
+                if isinstance(loaded, dict):
+                    data = loaded
+                    real_title = data.get("headline") or data.get("title") or real_title
+                    raw_summary = data.get("summary") or data.get("pib_executive_context") or ""
+                    summary_preview = (raw_summary[:120] + "...") if len(raw_summary) > 120 else raw_summary
+            except Exception:
+                pass
+
+            note_dt_ist = _resolve_ca_note_ist(data, getattr(obj, "last_modified", None))
+            size_bytes = getattr(obj, "size", 0) or 0
+
+            candidate = {
+                "object_key": key,
+                "filename": filename,
+                "prid": prid,
+                "chapter": ch_name,
+                "topic": tp_name,
+                "title": real_title,
+                "preview": summary_preview,
+                "size_kb": round(size_bytes / 1024, 2),
+                "updated_at": note_dt_ist.isoformat(),
+                "_sort_ts": note_dt_ist.timestamp(),
+            }
+
+            existing = deduped_by_prid.get(prid)
+            if not existing or candidate["_sort_ts"] > existing["_sort_ts"]:
+                deduped_by_prid[prid] = candidate
+
+        today_items = []
+        weekly_items = []
+        earlier_items = []
+
+        for item in deduped_by_prid.values():
+            note_date_ist = datetime.fromtimestamp(item["_sort_ts"], tz=IST).date()
+            if note_date_ist == today_ist:
+                today_items.append(item)
+            elif seven_days_ago_ist <= note_date_ist < today_ist:
+                weekly_items.append(item)
+            else:
+                earlier_items.append(item)
+
+        def _finalize(bucket_list):
+            bucket_list.sort(key=lambda x: x["_sort_ts"], reverse=True)
+            trimmed = bucket_list[:limit_per_bucket]
+            for row in trimmed:
+                row.pop("_sort_ts", None)
+            return trimmed
+
+        final_today = _finalize(today_items)
+        final_weekly = _finalize(weekly_items)
+        final_earlier = _finalize(earlier_items)
+
+        result_payload = {
+            "status": "success",
+            "as_of_ist": today_ist.isoformat(),
+            "chapter": None if clean_chapter == "all" else clean_chapter,
+            "counts": {
+                "today": len(final_today),
+                "past_7_days": len(final_weekly),
+                "earlier": len(final_earlier),
+                "total": len(final_today) + len(final_weekly) + len(final_earlier),
+            },
+            "sections": {
+                "today": final_today,
+                "past_7_days": final_weekly,
+                "earlier": final_earlier,
+            },
+        }
+
+        set_cached_json(cache_key, result_payload, ex_seconds=300)
+
+        duration_ms = (time.perf_counter() - start_time) * 1000
+        response.headers["Cache-Control"] = "public, max-age=120, s-maxage=300, stale-while-revalidate=60"
+        response.headers["X-Cache"] = "MISS"
+        response.headers["X-Response-Time"] = f"{duration_ms:.2f}ms"
+        return result_payload
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to build current affairs feed: {str(e)}")
 
 @app.get("/api/current-affairs/chapters")
 def list_ca_chapters(response: Response):
@@ -1739,6 +1902,7 @@ def purge_system_cache(tag: str = Query(..., description="blueprint, articles, p
         cleared += delete_cached_pattern("ca:notes:*")
         cleared += delete_cached_pattern("ca:topics:*")
         delete_cached_key("ca:notes:latest")
+        delete_cached_pattern("ca:feed:*")
         cleared += 1
     else:
         raise HTTPException(status_code=400, detail=f"Unrecognized cache tag '{tag}'")
@@ -2149,6 +2313,7 @@ def save_amended_smart_note(payload: AdminSmartNoteUpdateRequest):
         delete_cached_key(f"ca:content:v4:{payload.object_key}")
         delete_cached_key("ca:notes:latest")
         delete_cached_pattern("ca:notes:*")
+        delete_cached_pattern("ca:feed:*")
 
         return {
             "status": "success",

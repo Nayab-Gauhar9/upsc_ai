@@ -1,10 +1,9 @@
-
 import os
 from typing import Optional, List, Dict, Any
 from datetime import datetime, timezone
 from dotenv import load_dotenv
 from langchain_core.prompts import ChatPromptTemplate
-from langchain_groq import ChatGroq
+from langchain_openai import ChatOpenAI
 
 from src.classifiers.base import ArticleClassifier
 from src.classifiers.schema import ClassificationResult
@@ -13,38 +12,44 @@ from src.classifiers.taxonomy import LAXMIKANTH_8TH_EDITION
 
 load_dotenv()
 
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+DEFAULT_CLASSIFIER_MODEL = os.getenv(
+    "OPENROUTER_CLASSIFIER_MODEL",
+    "nvidia/nemotron-3.5-lightning:free",
+)
 
-class LangChainGroqClassifier(ArticleClassifier):
-    PROVIDER = "groq"
-    MODEL = "openai/gpt-oss-120b"
+
+def _default_headers() -> Dict[str, str]:
+    headers: Dict[str, str] = {"X-Title": "Polity Mentor"}
+    referer = os.getenv("OPENROUTER_SITE_URL") or os.getenv("APP_URL")
+    if referer:
+        headers["HTTP-Referer"] = referer
+    return headers
+
+
+class LangChainOpenRouterClassifier(ArticleClassifier):
+    PROVIDER = "openrouter"
+    MODEL = DEFAULT_CLASSIFIER_MODEL
     MAX_TOKENS = 5000
 
     def __init__(
         self,
         api_key: Optional[str] = None,
-        model_name: str = "openai/gpt-oss-120b",
+        model_name: str = DEFAULT_CLASSIFIER_MODEL,
         temperature: float = 0.1,
     ):
-        self.api_key = api_key or os.getenv("GROQ_API_KEY")
+        self.api_key = api_key or os.getenv("OPENROUTER_API_KEY")
         if not self.api_key:
             raise ValueError(
-                "GROQ_API_KEY is not set. Please set the GROQ_API_KEY environment variable or pass api_key."
+                "OPENROUTER_API_KEY is not set. Please set OPENROUTER_API_KEY or pass api_key."
             )
 
-        self.MODEL = model_name
+        self.MODEL = model_name or DEFAULT_CLASSIFIER_MODEL
+        self.temperature = temperature
 
-        # 1. Initialize Groq Chat Model
-        self.llm = ChatGroq(
-            model=model_name,
-            api_key=self.api_key,
-            temperature=temperature,
-            max_tokens=self.MAX_TOKENS,
-        )
-
-        # 2. Bind the Pydantic schema for strict structured output
+        self.llm = self._build_llm(self.api_key, self.MODEL)
         self.structured_llm = self.llm.with_structured_output(ClassificationResult)
 
-        # 3. Define Prompt Template matching your exact hf.py user prompt structure
         self.prompt = ChatPromptTemplate.from_messages([
             ("system", SYSTEM_PROMPT),
             (
@@ -62,8 +67,17 @@ class LangChainGroqClassifier(ArticleClassifier):
             ),
         ])
 
-        # 4. Build LCEL Chain
         self.chain = self.prompt | self.structured_llm
+
+    def _build_llm(self, key: str, model: str) -> ChatOpenAI:
+        return ChatOpenAI(
+            model=model,
+            api_key=key,
+            base_url=OPENROUTER_BASE_URL,
+            temperature=self.temperature,
+            max_tokens=self.MAX_TOKENS,
+            default_headers=_default_headers(),
+        )
 
     @staticmethod
     def _chapter_text() -> str:
@@ -73,37 +87,36 @@ class LangChainGroqClassifier(ArticleClassifier):
         )
 
     def classify(
-        self, record: Dict[str, Any], api_key: Optional[str] = None
+        self,
+        record: Dict[str, Any],
+        api_key: Optional[str] = None,
+        model_name: Optional[str] = None,
     ) -> ClassificationResult:
-      chapters = self._chapter_text()
-      title = record.get("title", "")
-      article_text = record.get("article_text", "") or record.get("content", "")
+        chapters = self._chapter_text()
+        title = record.get("title", "")
+        article_text = record.get("article_text", "") or record.get("content", "")
 
-      # Select chain: use rotated key if provided, else fall back to default chain
-      if api_key and api_key != self.api_key:
-        active_llm = ChatGroq(
-            model=self.MODEL,
-            api_key=api_key,
-            temperature=self.llm.temperature,
-            max_tokens=self.MAX_TOKENS,
-        )
-        active_chain = (
-            self.prompt | active_llm.with_structured_output(ClassificationResult)
-        )
-      else:
-        active_chain = self.chain
+        active_key = api_key or self.api_key
+        active_model = model_name or self.MODEL
+        if active_model:
+            self.MODEL = active_model
 
-      # Invoke the LCEL chain
-      result: ClassificationResult = active_chain.invoke({
-          "chapters": chapters,
-          "title": title,
-          "article_text": article_text,
-      })
+        if active_key != self.api_key or active_model != self.llm.model_name:
+            active_llm = self._build_llm(active_key, active_model)
+            active_chain = self.prompt | active_llm.with_structured_output(ClassificationResult)
+        else:
+            active_chain = self.chain
 
-      if result.classified_at is None:
-        result.classified_at = datetime.now(timezone.utc)
+        result: ClassificationResult = active_chain.invoke({
+            "chapters": chapters,
+            "title": title,
+            "article_text": article_text,
+        })
 
-      return result
+        if result.classified_at is None:
+            result.classified_at = datetime.now(timezone.utc)
+
+        return result
 
     def classify_batch(
         self, items: List[Dict[str, Any]], max_concurrency: int = 2

@@ -2,12 +2,27 @@ import os
 from typing import Any, Dict, Optional
 from dotenv import load_dotenv
 from langchain_core.prompts import ChatPromptTemplate
-from langchain_groq import ChatGroq
+from langchain_openai import ChatOpenAI
 
 from src.analyser.study_schema import StudyIntelligenceResult
-from src.classifiers.taxonomy import CHAPTER_BY_TITLE, is_valid_chapter
+from src.classifiers.taxonomy import CHAPTER_BY_TITLE, is_valid_chapter, get_chapter_title
 
 load_dotenv()
+
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+DEFAULT_SYNTHESIS_MODEL = os.getenv(
+    "OPENROUTER_SYNTHESIS_MODEL",
+    "nvidia/nemotron-3-ultra-550b-a55b:free",
+)
+
+
+def _default_headers() -> Dict[str, str]:
+    headers: Dict[str, str] = {"X-Title": "Polity Mentor"}
+    referer = os.getenv("OPENROUTER_SITE_URL") or os.getenv("APP_URL")
+    if referer:
+        headers["HTTP-Referer"] = referer
+    return headers
+
 
 SYSTEM_PROMPT = """You are the Senior UPSC Civil Services Examination (CSE) Academic Director & Constitutional Jurisprudence Lead for Polity Mentor.
 Your mission is to transform raw Press Information Bureau (PIB) releases into authoritative, high-yield, razor-sharp exam intelligence strictly tailored for GS-II (Governance, Constitution, Polity, Social Justice & International Relations).
@@ -57,18 +72,20 @@ You MUST strictly comply with these universal pedagogical & technical directives
 
 
 class UPSCStudySynthesizer:
-    def __init__(self, model_name: str = "openai/gpt-oss-120b", temperature: float = 0.15):
-        self.api_key = os.getenv("GROQ_API_KEY")
+    def __init__(
+        self,
+        model_name: str = DEFAULT_SYNTHESIS_MODEL,
+        temperature: float = 0.15,
+        api_key: Optional[str] = None,
+    ):
+        self.api_key = api_key or os.getenv("OPENROUTER_API_KEY")
         if not self.api_key:
-            raise ValueError("GROQ_API_KEY is not set.")
+            raise ValueError("OPENROUTER_API_KEY is not set.")
 
-        self.llm = ChatGroq(
-            model=model_name,
-            api_key=self.api_key,
-            temperature=temperature,
-            max_tokens=4096,
-        )
-        # Binds the Pydantic schema so Groq registers backward_linkages as an array of objects
+        self.model_name = model_name or DEFAULT_SYNTHESIS_MODEL
+        self.temperature = temperature
+
+        self.llm = self._build_llm(self.api_key, self.model_name)
         self.structured_llm = self.llm.with_structured_output(StudyIntelligenceResult)
 
         self.prompt = ChatPromptTemplate.from_messages([
@@ -87,7 +104,24 @@ class UPSCStudySynthesizer:
 
         self.chain = self.prompt | self.structured_llm
 
-    def synthesize(self, chapter_name: str, topic: str, record: Dict[str, Any]) -> StudyIntelligenceResult:
+    def _build_llm(self, key: str, model: str) -> ChatOpenAI:
+        return ChatOpenAI(
+            model=model,
+            api_key=key,
+            base_url=OPENROUTER_BASE_URL,
+            temperature=self.temperature,
+            max_tokens=4096,
+            default_headers=_default_headers(),
+        )
+
+    def synthesize(
+        self,
+        chapter_name: str,
+        topic: str,
+        record: Dict[str, Any],
+        api_key: Optional[str] = None,
+        model_name: Optional[str] = None,
+    ) -> StudyIntelligenceResult:
         article_text = (
             record.get("article_text")
             or record.get("content")
@@ -97,7 +131,6 @@ class UPSCStudySynthesizer:
         )
         title = record.get("title") or record.get("headline") or ""
 
-        # Normalize and validate chapter against taxonomy to ensure clean R2 paths
         clean_chapter = chapter_name.strip()
         if clean_chapter in CHAPTER_BY_TITLE:
             validated_chapter = clean_chapter
@@ -105,14 +138,21 @@ class UPSCStudySynthesizer:
             try:
                 ch_num = int(clean_chapter.split()[0].replace("Chapter", "").strip())
                 if is_valid_chapter(ch_num):
-                    from src.classifiers.taxonomy import get_chapter_title
                     validated_chapter = get_chapter_title(ch_num)
                 else:
                     validated_chapter = clean_chapter
             except Exception:
                 validated_chapter = clean_chapter
 
-        return self.chain.invoke({
+        active_key = api_key or self.api_key
+        active_model = model_name or self.model_name
+        if active_key != self.api_key or active_model != self.llm.model_name:
+            active_llm = self._build_llm(active_key, active_model)
+            active_chain = self.prompt | active_llm.with_structured_output(StudyIntelligenceResult)
+        else:
+            active_chain = self.chain
+
+        return active_chain.invoke({
             "chapter_name": validated_chapter,
             "topic": topic,
             "title": title,

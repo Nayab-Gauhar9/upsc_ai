@@ -1,4 +1,3 @@
-# src/classifiers/schema.py
 from datetime import datetime, timezone
 from typing import Optional
 from pydantic import BaseModel, Field, model_validator
@@ -8,11 +7,11 @@ from src.classifiers.taxonomy import is_valid_chapter
 
 class ClassificationResult(BaseModel):
     relevant: bool = Field(
-        description="True if the PIB article is relevant to Indian Polity (Laxmikanth syllabus), False otherwise."
+        description="True if the PIB article is relevant to Indian Polity/Governance (Laxmikanth syllabus), False otherwise."
     )
     chapter_number: Optional[int] = Field(
         default=None,
-        description="The relevant Laxmikanth chapter number (1 to 76/80) if relevant, otherwise null."
+        description="The relevant Laxmikanth chapter number (1 to 92) if relevant, otherwise null."
     )
     topic: Optional[str] = Field(
         default=None,
@@ -20,14 +19,14 @@ class ClassificationResult(BaseModel):
     )
     subtopic: Optional[str] = Field(
         default=None,
-        description="Specific micro-topic or constitutional aspect discussed, otherwise null."
+        description="Specific micro-topic or constitutional/governance aspect discussed, otherwise null."
     )
     reason: str = Field(
-        description="Clear justification explaining why this article maps or does not map to the Laxmikanth chapter/polity."
+        description="Clear justification explaining why this article maps or does not map to the Laxmikanth chapter/polity (max 25 words)."
     )
     confidence: float = Field(
         default=1.0,
-        description="Confidence score between 0.0 and 1.0."
+        description="Confidence score between 0.0 and 1.0 (use 0.50-0.74 for borderline cases)."
     )
     classified_at: datetime = Field(
         default_factory=lambda: datetime.now(timezone.utc),
@@ -36,15 +35,12 @@ class ClassificationResult(BaseModel):
 
     @model_validator(mode="after")
     def validate_classification(self):
-        # Reason non-empty check
         if not self.reason or not self.reason.strip():
             raise ValueError("reason must be a non-empty string")
 
-        # Confidence range
         if not (0.0 <= self.confidence <= 1.0):
             raise ValueError("confidence must be between 0.0 and 1.0")
 
-        # Relevance-dependent checks
         if not self.relevant:
             if self.chapter_number is not None:
                 raise ValueError("chapter_number must be None when relevant is False")
