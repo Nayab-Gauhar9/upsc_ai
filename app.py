@@ -29,7 +29,8 @@ from src.cache import delete_cached_key, delete_cached_pattern
 import urllib.parse
 from fastapi.responses import StreamingResponse
 from src.services.pdf_generator import generate_pdf_from_markdown
-
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from fastapi import BackgroundTasks
 storage = MinIOStorage()
 
 retriever = UPSCRetriever()
@@ -906,15 +907,16 @@ def _resolve_ca_note_ist(raw_data: dict, obj_last_modified) -> datetime:
 def get_ca_timeline_feed(
     response: Response,
     chapter: Optional[str] = Query(None, description="Optional chapter filter"),
-    limit_per_bucket: int = Query(50, ge=1, le=200),
+    limit_per_bucket: Optional[int] = Query(None, ge=1, description="Optional bucket limit (unbounded by default)"),
 ):
     """
     Groups PIB smart notes into Today, Past 7 Days (Weekly), and Earlier in IST
-    while preserving a consistent note payload structure.
+    while preserving a consistent note payload structure and fast parallel loading.
     """
     start_time = time.perf_counter()
     clean_chapter = chapter.strip("/") if chapter and chapter.strip() not in ("", "All") else "all"
-    cache_key = f"ca:feed:v1:{clean_chapter}:l={limit_per_bucket}"
+    limit_tag = str(limit_per_bucket) if limit_per_bucket is not None else "all"
+    cache_key = f"ca:feed:v2:{clean_chapter}:l={limit_tag}"
 
     cached = get_cached_json(cache_key)
     if cached:
@@ -932,8 +934,7 @@ def get_ca_timeline_feed(
         today_ist = now_ist.date()
         seven_days_ago_ist = today_ist - timedelta(days=7)
 
-        deduped_by_prid = {}
-
+        candidates_meta = []
         for obj in raw_objects:
             key = getattr(obj, "object_name", None) or getattr(obj, "key", "")
             if not key or key.endswith("/") or not key.endswith(".json") or "smart_notes_" not in key:
@@ -944,7 +945,22 @@ def get_ca_timeline_feed(
             tp_name = parts[3] if len(parts) >= 5 else "Current Affairs"
             filename = parts[-1]
             prid = filename.replace("smart_notes_", "").replace(".json", "")
+            size_bytes = getattr(obj, "size", 0) or 0
+            last_mod = getattr(obj, "last_modified", None)
 
+            candidates_meta.append({
+                "key": key,
+                "prid": prid,
+                "ch_name": ch_name,
+                "tp_name": tp_name,
+                "filename": filename,
+                "size_bytes": size_bytes,
+                "last_mod": last_mod,
+            })
+
+        def _load_one(meta):
+            key = meta["key"]
+            prid = meta["prid"]
             real_title = f"PIB Release #{prid}"
             summary_preview = ""
             data = {}
@@ -958,25 +974,31 @@ def get_ca_timeline_feed(
             except Exception:
                 pass
 
-            note_dt_ist = _resolve_ca_note_ist(data, getattr(obj, "last_modified", None))
-            size_bytes = getattr(obj, "size", 0) or 0
-
-            candidate = {
+            note_dt_ist = _resolve_ca_note_ist(data, meta["last_mod"])
+            return {
                 "object_key": key,
-                "filename": filename,
+                "filename": meta["filename"],
                 "prid": prid,
-                "chapter": ch_name,
-                "topic": tp_name,
+                "chapter": meta["ch_name"],
+                "topic": meta["tp_name"],
                 "title": real_title,
                 "preview": summary_preview,
-                "size_kb": round(size_bytes / 1024, 2),
+                "size_kb": round(meta["size_bytes"] / 1024, 2),
                 "updated_at": note_dt_ist.isoformat(),
                 "_sort_ts": note_dt_ist.timestamp(),
             }
 
-            existing = deduped_by_prid.get(prid)
-            if not existing or candidate["_sort_ts"] > existing["_sort_ts"]:
-                deduped_by_prid[prid] = candidate
+        deduped_by_prid = {}
+        if candidates_meta:
+            max_workers = min(16, max(4, len(candidates_meta)))
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futures = [pool.submit(_load_one, m) for m in candidates_meta]
+                for fut in as_completed(futures):
+                    candidate = fut.result()
+                    prid = candidate["prid"]
+                    existing = deduped_by_prid.get(prid)
+                    if not existing or candidate["_sort_ts"] > existing["_sort_ts"]:
+                        deduped_by_prid[prid] = candidate
 
         today_items = []
         weekly_items = []
@@ -993,7 +1015,7 @@ def get_ca_timeline_feed(
 
         def _finalize(bucket_list):
             bucket_list.sort(key=lambda x: x["_sort_ts"], reverse=True)
-            trimmed = bucket_list[:limit_per_bucket]
+            trimmed = bucket_list[:limit_per_bucket] if limit_per_bucket is not None else bucket_list
             for row in trimmed:
                 row.pop("_sort_ts", None)
             return trimmed
@@ -1019,7 +1041,7 @@ def get_ca_timeline_feed(
             },
         }
 
-        set_cached_json(cache_key, result_payload, ex_seconds=300)
+        set_cached_json(cache_key, result_payload, ex_seconds=86400)
 
         duration_ms = (time.perf_counter() - start_time) * 1000
         response.headers["Cache-Control"] = "public, max-age=120, s-maxage=300, stale-while-revalidate=60"
@@ -2710,6 +2732,162 @@ async def download_smart_note_pdf(object_key: str = Query(..., description="MinI
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"PDF generation failed: {str(e)}")
+def _warm_default_ca_feed():
+    """Rebuilds the default CA feed cache in the background."""
+    try:
+        dummy_response = Response()
+        get_ca_timeline_feed(response=dummy_response, chapter=None, limit_per_bucket=None)
+    except Exception as e:
+        print(f"[!] Background feed warm failed: {e}")
+
+@app.post("/api/admin/warm-feed-cache")
+def warm_ca_feed_cache(background_tasks: BackgroundTasks):
+    """Flushes stale CA feed keys and immediately re-warms the default 24h cache."""
+    cleared = delete_cached_pattern("ca:feed:*")
+    delete_cached_key("ca:notes:latest")
+    background_tasks.add_task(_warm_default_ca_feed)
+    return {
+        "status": "success",
+        "keys_evicted": cleared,
+        "message": "Feed cache flushed and background warm-up queued."
+    }
+
+@app.put("/api/admin/smart-notes/save")
+def save_amended_smart_note(payload: AdminSmartNoteUpdateRequest):
+    """
+    Overwrites the amended smart note JSON in MinIO/R2, harmonizes both
+    legacy (rule/trap) and modern (statement/is_correct/explanation) fields,
+    and flushes all downstream Redis caches (including ca:content:v5).
+    """
+    try:
+        # 1. Fetch current object from R2 safely
+        current_data = {}
+        try:
+            existing = storage.get_json(payload.object_key)
+            if isinstance(existing, dict):
+                current_data = existing
+        except Exception:
+            current_data = {}
+
+        # 2. Merge updates
+        if payload.raw_json_override:
+            updated_data = payload.raw_json_override
+        else:
+            updated_data = dict(current_data)
+
+            # Direct scalar & text synchronizations
+            if payload.headline is not None:
+                updated_data["headline"] = payload.headline.strip()
+                updated_data["title"] = payload.headline.strip()
+
+            if payload.sub_headline is not None:
+                updated_data["sub_headline"] = payload.sub_headline.strip()
+
+            if payload.summary is not None or payload.pib_executive_context is not None:
+                val = (payload.summary or payload.pib_executive_context or "").strip()
+                updated_data["summary"] = val
+                updated_data["pib_executive_context"] = val
+
+            if payload.why_it_matters is not None or payload.strategic_upsc_value is not None:
+                val = (payload.why_it_matters or payload.strategic_upsc_value or "").strip()
+                updated_data["why_it_matters"] = val
+                updated_data["strategic_upsc_value"] = val
+
+            if payload.smart_notes is not None:
+                updated_data["smart_notes"] = [
+                    str(pt).strip() for pt in payload.smart_notes if str(pt).strip()
+                ]
+
+            # 3. Synchronize Backward Linkages (Ensure both 'title' and 'anchor' exist)
+            if payload.backward_linkages is not None:
+                cleaned_linkages = []
+                for item in payload.backward_linkages:
+                    if isinstance(item, dict):
+                        t = (item.get("title") or item.get("anchor") or "").strip()
+                        d = (item.get("description") or item.get("desc") or "").strip()
+                        cleaned_linkages.append({
+                            "title": t,
+                            "anchor": t,
+                            "description": d
+                        })
+                    elif isinstance(item, str):
+                        parts = [p.strip() for p in item.split(":", 1)]
+                        if len(parts) == 2:
+                            cleaned_linkages.append({"title": parts[0], "anchor": parts[0], "description": parts[1]})
+                        else:
+                            cleaned_linkages.append({"title": item.strip(), "anchor": item.strip(), "description": ""})
+                updated_data["backward_linkages"] = cleaned_linkages
+
+            # 4. Synchronize Prelims Drill Points (Enforce explicit boolean `is_correct`)
+            if payload.prelims_practice_points is not None:
+                cleaned_prelims = []
+                for item in payload.prelims_practice_points:
+                    if isinstance(item, dict):
+                        stmt = (item.get("statement") or item.get("rule") or "").strip()
+                        expl = (item.get("explanation") or item.get("trap") or "").strip()
+
+                        # Preserve explicit boolean from frontend toggle, defaulting to False if marked as trap
+                        is_corr = item.get("is_correct")
+                        if is_corr is None:
+                            is_corr = False if item.get("trap") else True
+
+                        cleaned_prelims.append({
+                            "statement": stmt,
+                            "rule": stmt,
+                            "is_correct": bool(is_corr),
+                            "explanation": expl,
+                            "trap": expl
+                        })
+                    else:
+                        cleaned_prelims.append({
+                            "statement": str(item).strip(),
+                            "rule": str(item).strip(),
+                            "is_correct": True,
+                            "explanation": "",
+                            "trap": ""
+                        })
+                updated_data["prelims_practice_points"] = cleaned_prelims
+
+            if payload.mains_question is not None or payload.mains_analytical_question is not None:
+                m_val = (payload.mains_analytical_question or payload.mains_question or "").strip()
+                updated_data["mains_question"] = m_val
+                updated_data["mains_analytical_question"] = m_val
+
+        # Timestamp audit
+        updated_data["last_manually_edited_at"] = datetime.utcnow().isoformat()
+
+        # 5. Direct R2 / MinIO Byte Stream Upload
+        json_bytes = json.dumps(updated_data, ensure_ascii=False, indent=2).encode("utf-8")
+        data_stream = io.BytesIO(json_bytes)
+
+        if hasattr(storage, "upload_json"):
+            storage.upload_json(payload.object_key, updated_data)
+        elif hasattr(storage, "client"):
+            storage.client.put_object(
+                bucket_name=storage.bucket,
+                object_name=payload.object_key,
+                data=data_stream,
+                length=len(json_bytes),
+                content_type="application/json"
+            )
+        else:
+            raise AttributeError("Unable to locate S3 upload client on MinIOStorage instance")
+
+        # 6. Flush all relevant Redis cache keys
+        delete_cached_key(f"ca:content:v5:{payload.object_key}")
+        delete_cached_key(f"ca:content:v4:{payload.object_key}")
+        delete_cached_key("ca:notes:latest")
+        delete_cached_pattern("ca:notes:*")
+        delete_cached_pattern("ca:feed:*")
+
+        return {
+            "status": "success",
+            "message": "Smart Note successfully amended in R2 and all caches purged",
+            "object_key": payload.object_key,
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to persist smart note to R2: {str(e)}")
+
 
 if __name__ == "__main__":
     import uvicorn
