@@ -37,6 +37,9 @@ retriever = UPSCRetriever()
 generator = UPSCRAGGenerator(model_name="openai/gpt-oss-120b")
 SMART_NOTES_PREFIX = "pib/smart_notes/"
 
+from src.observability import init_sentry
+init_sentry("upsc_ai-app")
+
 def fetch_quality_gated_dossiers(
     query_str: str,
     db: Session,
@@ -2751,6 +2754,10 @@ def warm_ca_feed_cache(background_tasks: BackgroundTasks):
         "keys_evicted": cleared,
         "message": "Feed cache flushed and background warm-up queued."
     }
+
+@app.get("/sentry-debug")
+async def trigger_error():
+    division_by_zero = 1 / 0
 
 @app.put("/api/admin/smart-notes/save")
 def save_amended_smart_note(payload: AdminSmartNoteUpdateRequest):
