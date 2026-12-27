@@ -31,6 +31,12 @@ from fastapi.responses import StreamingResponse
 from src.services.pdf_generator import generate_pdf_from_markdown
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from fastapi import BackgroundTasks
+from src.metrics import (
+    CACHE_EVENTS_TOTAL,
+    PYQ_QUERIES_TOTAL,
+    PrometheusMiddleware,
+    metrics_response,
+)
 storage = MinIOStorage()
 
 retriever = UPSCRetriever()
@@ -228,6 +234,22 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.add_middleware(SlowAPIMiddleware)
+app.add_middleware(PrometheusMiddleware)
+
+METRICS_TOKEN = os.getenv("METRICS_TOKEN", "")
+
+@app.get("/metrics", include_in_schema=False)
+def prometheus_metrics(request: Request):
+    if METRICS_TOKEN:
+        auth_header = request.headers.get("Authorization", "")
+        token_header = request.headers.get("X-Metrics-Token", "")
+        expected_bearer = f"Bearer {METRICS_TOKEN}"
+        if not (
+            secrets.compare_digest(auth_header, expected_bearer)
+            or secrets.compare_digest(token_header, METRICS_TOKEN)
+        ):
+            raise HTTPException(status_code=401, detail="Unauthorized")
+    return metrics_response()
 
 @app.api_route("/health", methods=["GET", "HEAD"])
 def health_check():
@@ -238,8 +260,9 @@ def get_latest_note(response: Response):
     start_time = time.perf_counter()
     cache_key = "ca:notes:latest"
     cached = get_cached_json(cache_key)
-    
+
     if cached:
+        CACHE_EVENTS_TOTAL.labels(tier="redis", result="hit").inc()
         duration_ms = (time.perf_counter() - start_time) * 1000
         response.headers["Cache-Control"] = "public, max-age=60, s-maxage=600, stale-while-revalidate=30"
         response.headers["X-Cache"] = "HIT"
@@ -249,14 +272,16 @@ def get_latest_note(response: Response):
     try:
         notes = retriever.storage.list_latest_smart_notes(limit=1)
         if not notes:
+            CACHE_EVENTS_TOTAL.labels(tier="redis", result="miss").inc()
             return {"status": "empty", "note": None}
-        
+
         result_payload = {
             "status": "success",
-            "note": notes[0]
+            "note": notes[0],
         }
         set_cached_json(cache_key, result_payload, ex_seconds=600)  # 10 minutes
-        
+        CACHE_EVENTS_TOTAL.labels(tier="redis", result="miss").inc()
+
         duration_ms = (time.perf_counter() - start_time) * 1000
         response.headers["Cache-Control"] = "public, max-age=60, s-maxage=600, stale-while-revalidate=30"
         response.headers["X-Cache"] = "MISS"
@@ -575,112 +600,114 @@ async def search_notes(payload: SearchRequest, db: Session = Depends(get_db)):
 async def generate_answer(
     payload: GenerateRequest, db: Session = Depends(get_db)
 ):
-  try:
-    # 1. Quality-gated retrieval of master dossiers (SQL macro anchor)
-    dossier_contexts = fetch_quality_gated_dossiers(
-        query_str=payload.question,
-        db=db,
-        min_keyword_match_ratio=0.65,
-        max_dossiers=3,
-    )
-
-    # 2. Retrieve candidate PIB notes from pgvector + MinIO
-    candidate_notes = retriever.retrieve_smart_notes_for_query(
-        payload.question, top_k=max(payload.top_k, 5)
-    )
-
-    # 3. Filter PIB notes using calibrated 0.45 threshold (replaces 0.65)
-    quality_pib_notes = filter_quality_pib_notes(
-        candidate_notes, min_score=0.45
-    )
-
-    # 4. Dynamic Blending
-    blended_sources = []
-    if dossier_contexts:
-      blended_sources.extend(dossier_contexts)
-      blended_sources.extend(quality_pib_notes[:2])
-    else:
-      blended_sources.extend(quality_pib_notes[: payload.top_k])
-
-    # 5. Guard against empty context
-    if not blended_sources:
-      return {
-          "status": "success",
-          "sources_count": 0,
-          "has_dossier_anchor": False,
-          "references": [],
-          "model_answer": (
-              "No directly relevant current affairs dossiers or PIB releases met"
-              " the confidence threshold for this query. Please refine your"
-              " query or specify a constitutional provision."
-          ),
-      }
-
-    # 6. Generate answer using strictly high-relevance sources
-    answer = generator.generate_expert_response(
-        payload.question, blended_sources
-    )
-
-    # 7. Log query history
-    if payload.firebase_uid:
-      user = (
-          db.query(User)
-          .filter(User.firebase_uid == payload.firebase_uid)
-          .first()
-      )
-      if user:
-        history_entry = UserQueryHistory(
-            user_id=user.id,
-            question=payload.question,
-            model_answer=answer,
+    try:
+        # 1. Quality-gated retrieval of master dossiers (SQL macro anchor)
+        dossier_contexts = fetch_quality_gated_dossiers(
+            query_str=payload.question,
+            db=db,
+            min_keyword_match_ratio=0.65,
+            max_dossiers=3,
         )
-        db.add(history_entry)
-        db.commit()
 
-    # 8. Resolve real titles and confidence percentages for references
-    references = []
-    for s in blended_sources:
-      smart_note_data = (
-          s.get("smart_notes") if isinstance(s.get("smart_notes"), dict) else {}
-      )
+        # 2. Retrieve candidate PIB notes from pgvector + MinIO
+        candidate_notes = retriever.retrieve_smart_notes_for_query(
+            payload.question, top_k=max(payload.top_k, 5)
+        )
 
-      resolved_title = (
-          s.get("headline")
-          or s.get("title")
-          or smart_note_data.get("headline")
-          or smart_note_data.get("title")
-          or f"PIB Release #{s.get('prid', '')}"
-      )
+        # 3. Filter PIB notes using calibrated 0.45 threshold (replaces 0.65)
+        quality_pib_notes = filter_quality_pib_notes(
+            candidate_notes, min_score=0.45
+        )
 
-      # Extract similarity or confidence
-      conf_val = s.get("confidence_percentage")
-      if conf_val is None:
-        if s.get("similarity_score") is not None:
-          conf_val = round(float(s["similarity_score"]) * 100, 2)
-        elif s.get("relevance_score") is not None:
-          conf_val = round(float(s["relevance_score"]) * 100, 2)
+        # 4. Dynamic Blending
+        blended_sources = []
+        if dossier_contexts:
+            blended_sources.extend(dossier_contexts)
+            blended_sources.extend(quality_pib_notes[:2])
+        else:
+            blended_sources.extend(quality_pib_notes[: payload.top_k])
 
-      references.append({
-          "title": resolved_title,
-          "type": s.get("source_type", "article"),
-          "source": s.get("source") or s.get("publication") or "PIB Note",
-          "slug": s.get("issue_slug"),
-          "prid": s.get("prid"),
-          "confidence": f"{conf_val}%" if conf_val is not None else None,
-      })
+        # 5. Guard against empty context
+        if not blended_sources:
+            PYQ_QUERIES_TOTAL.labels(status="empty").inc()
+            return {
+                "status": "success",
+                "sources_count": 0,
+                "has_dossier_anchor": False,
+                "references": [],
+                "model_answer": (
+                    "No directly relevant current affairs dossiers or PIB releases met"
+                    " the confidence threshold for this query. Please refine your"
+                    " query or specify a constitutional provision."
+                ),
+            }
 
-    return {
-        "status": "success",
-        "sources_count": len(blended_sources),
-        "has_dossier_anchor": len(dossier_contexts) > 0,
-        "references": references,
-        "model_answer": answer,
-    }
+        # 6. Generate answer using strictly high-relevance sources
+        answer = generator.generate_expert_response(
+            payload.question, blended_sources
+        )
 
-  except Exception as e:
-    db.rollback()
-    raise HTTPException(status_code=500, detail=str(e))
+        # 7. Log query history
+        if payload.firebase_uid:
+            user = (
+                db.query(User)
+                .filter(User.firebase_uid == payload.firebase_uid)
+                .first()
+            )
+            if user:
+                history_entry = UserQueryHistory(
+                    user_id=user.id,
+                    question=payload.question,
+                    model_answer=answer,
+                )
+                db.add(history_entry)
+                db.commit()
 
+        # 8. Resolve real titles and confidence percentages for references
+        references = []
+        for s in blended_sources:
+            smart_note_data = (
+                s.get("smart_notes") if isinstance(s.get("smart_notes"), dict) else {}
+            )
+
+            resolved_title = (
+                s.get("headline")
+                or s.get("title")
+                or smart_note_data.get("headline")
+                or smart_note_data.get("title")
+                or f"PIB Release #{s.get('prid', '')}"
+            )
+
+            # Extract similarity or confidence
+            conf_val = s.get("confidence_percentage")
+            if conf_val is None:
+                if s.get("similarity_score") is not None:
+                    conf_val = round(float(s["similarity_score"]) * 100, 2)
+                elif s.get("relevance_score") is not None:
+                    conf_val = round(float(s["relevance_score"]) * 100, 2)
+
+            references.append({
+                "title": resolved_title,
+                "type": s.get("source_type", "article"),
+                "source": s.get("source") or s.get("publication") or "PIB Note",
+                "slug": s.get("issue_slug"),
+                "prid": s.get("prid"),
+                "confidence": f"{conf_val}%" if conf_val is not None else None,
+            })
+
+        PYQ_QUERIES_TOTAL.labels(status="ok").inc()
+        return {
+            "status": "success",
+            "sources_count": len(blended_sources),
+            "has_dossier_anchor": len(dossier_contexts) > 0,
+            "references": references,
+            "model_answer": answer,
+        }
+
+    except Exception as e:
+        PYQ_QUERIES_TOTAL.labels(status="error").inc()
+        db.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/api/users/history")
 async def get_user_history(
@@ -720,8 +747,9 @@ async def get_laxmikanth_chapters(response: Response):
     start_time = time.perf_counter()
     cache_key = "laxmikanth:chapters_list"
     cached = get_cached_json(cache_key)
-    
+
     if cached:
+        CACHE_EVENTS_TOTAL.labels(tier="redis", result="hit").inc()
         duration_ms = (time.perf_counter() - start_time) * 1000
         response.headers["Cache-Control"] = "public, max-age=3600, s-maxage=2592000, stale-while-revalidate=86400"
         response.headers["X-Cache"] = "HIT"
@@ -738,7 +766,8 @@ async def get_laxmikanth_chapters(response: Response):
         "chapters": chapters,
     }
     set_cached_json(cache_key, result_payload, ex_seconds=2592000)  # 30 days
-    
+    CACHE_EVENTS_TOTAL.labels(tier="redis", result="miss").inc()
+
     duration_ms = (time.perf_counter() - start_time) * 1000
     response.headers["Cache-Control"] = "public, max-age=3600, s-maxage=2592000, stale-while-revalidate=86400"
     response.headers["X-Cache"] = "MISS"
@@ -2209,144 +2238,6 @@ class AdminSmartNoteUpdateRequest(BaseModel):
     raw_json_override: Optional[dict] = None
     re_render_slides: Optional[bool] = False
 
-import io
-import json
-
-@app.put("/api/admin/smart-notes/save")
-def save_amended_smart_note(payload: AdminSmartNoteUpdateRequest):
-    """
-    Overwrites the amended smart note JSON in MinIO/R2, harmonizes both
-    legacy (rule/trap) and modern (statement/is_correct/explanation) fields,
-    and flushes all downstream Redis caches (including ca:content:v5).
-    """
-    try:
-        # 1. Fetch current object from R2 safely
-        current_data = {}
-        try:
-            existing = storage.get_json(payload.object_key)
-            if isinstance(existing, dict):
-                current_data = existing
-        except Exception:
-            current_data = {}
-
-        # 2. Merge updates
-        if payload.raw_json_override:
-            updated_data = payload.raw_json_override
-        else:
-            updated_data = dict(current_data)
-
-            # Direct scalar & text synchronizations
-            if payload.headline is not None:
-                updated_data["headline"] = payload.headline.strip()
-                updated_data["title"] = payload.headline.strip()
-
-            if payload.sub_headline is not None:
-                updated_data["sub_headline"] = payload.sub_headline.strip()
-
-            if payload.summary is not None or payload.pib_executive_context is not None:
-                val = (payload.summary or payload.pib_executive_context or "").strip()
-                updated_data["summary"] = val
-                updated_data["pib_executive_context"] = val
-
-            if payload.why_it_matters is not None or payload.strategic_upsc_value is not None:
-                val = (payload.why_it_matters or payload.strategic_upsc_value or "").strip()
-                updated_data["why_it_matters"] = val
-                updated_data["strategic_upsc_value"] = val
-
-            if payload.smart_notes is not None:
-                updated_data["smart_notes"] = [
-                    str(pt).strip() for pt in payload.smart_notes if str(pt).strip()
-                ]
-
-            # 3. Synchronize Backward Linkages (Ensure both 'title' and 'anchor' exist)
-            if payload.backward_linkages is not None:
-                cleaned_linkages = []
-                for item in payload.backward_linkages:
-                    if isinstance(item, dict):
-                        t = (item.get("title") or item.get("anchor") or "").strip()
-                        d = (item.get("description") or item.get("desc") or "").strip()
-                        cleaned_linkages.append({
-                            "title": t,
-                            "anchor": t,
-                            "description": d
-                        })
-                    elif isinstance(item, str):
-                        parts = [p.strip() for p in item.split(":", 1)]
-                        if len(parts) == 2:
-                            cleaned_linkages.append({"title": parts[0], "anchor": parts[0], "description": parts[1]})
-                        else:
-                            cleaned_linkages.append({"title": item.strip(), "anchor": item.strip(), "description": ""})
-                updated_data["backward_linkages"] = cleaned_linkages
-
-            # 4. Synchronize Prelims Drill Points (Enforce explicit boolean `is_correct`)
-            if payload.prelims_practice_points is not None:
-                cleaned_prelims = []
-                for item in payload.prelims_practice_points:
-                    if isinstance(item, dict):
-                        stmt = (item.get("statement") or item.get("rule") or "").strip()
-                        expl = (item.get("explanation") or item.get("trap") or "").strip()
-                        
-                        # Preserve explicit boolean from frontend toggle, defaulting to False if marked as trap
-                        is_corr = item.get("is_correct")
-                        if is_corr is None:
-                            is_corr = False if item.get("trap") else True
-
-                        cleaned_prelims.append({
-                            "statement": stmt,
-                            "rule": stmt,
-                            "is_correct": bool(is_corr),
-                            "explanation": expl,
-                            "trap": expl
-                        })
-                    else:
-                        cleaned_prelims.append({
-                            "statement": str(item).strip(),
-                            "rule": str(item).strip(),
-                            "is_correct": True,
-                            "explanation": "",
-                            "trap": ""
-                        })
-                updated_data["prelims_practice_points"] = cleaned_prelims
-
-            if payload.mains_question is not None or payload.mains_analytical_question is not None:
-                m_val = (payload.mains_analytical_question or payload.mains_question or "").strip()
-                updated_data["mains_question"] = m_val
-                updated_data["mains_analytical_question"] = m_val
-
-        # Timestamp audit
-        updated_data["last_manually_edited_at"] = datetime.utcnow().isoformat()
-
-        # 5. Direct R2 / MinIO Byte Stream Upload
-        json_bytes = json.dumps(updated_data, ensure_ascii=False, indent=2).encode("utf-8")
-        data_stream = io.BytesIO(json_bytes)
-
-        if hasattr(storage, "upload_json"):
-            storage.upload_json(payload.object_key, updated_data)
-        elif hasattr(storage, "client"):
-            storage.client.put_object(
-                bucket_name=storage.bucket,
-                object_name=payload.object_key,
-                data=data_stream,
-                length=len(json_bytes),
-                content_type="application/json"
-            )
-        else:
-            raise AttributeError("Unable to locate S3 upload client on MinIOStorage instance")
-
-        # 6. Flush all relevant Redis cache keys
-        delete_cached_key(f"ca:content:v5:{payload.object_key}")
-        delete_cached_key(f"ca:content:v4:{payload.object_key}")
-        delete_cached_key("ca:notes:latest")
-        delete_cached_pattern("ca:notes:*")
-        delete_cached_pattern("ca:feed:*")
-
-        return {
-            "status": "success",
-            "message": "Smart Note successfully amended in R2 and all caches purged",
-            "object_key": payload.object_key,
-        }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to persist smart note to R2: {str(e)}")
 
 # =====================================================================
 # 1. ATOMIC SMART NOTE CONTENT ENDPOINT (FLUTTERFLOW / WEB FRONTEND)
@@ -2755,9 +2646,6 @@ def warm_ca_feed_cache(background_tasks: BackgroundTasks):
         "message": "Feed cache flushed and background warm-up queued."
     }
 
-@app.get("/sentry-debug")
-async def trigger_error():
-    division_by_zero = 1 / 0
 
 @app.put("/api/admin/smart-notes/save")
 def save_amended_smart_note(payload: AdminSmartNoteUpdateRequest):
