@@ -25,6 +25,8 @@ from src.cache import get_cached_chapter, get_cached_json, set_cached_chapter, s
 from sqlalchemy import or_, select, func
 from sqlalchemy.orm import selectinload
 import time
+import io
+import json
 from src.cache import delete_cached_key, delete_cached_pattern
 import urllib.parse
 from fastapi.responses import StreamingResponse

@@ -1,0 +1,40 @@
+prometheus.scrape "upsc_ai" {
+  targets = [
+    {
+      __address__ = "upsc-ai-backend-9vnt.onrender.com",
+      __scheme__  = "https",
+      service     = "upsc_ai",
+      env         = "prod",
+    },
+  ]
+  metrics_path    = "/metrics"
+  scrape_interval = "60s"
+  scrape_timeout  = "15s"
+  forward_to      = [prometheus.remote_write.grafana_cloud.receiver]
+}
+
+prometheus.scrape "newspaper_ai" {
+  targets = [
+    {
+      __address__ = "newspaper-upsc-ai.onrender.com",
+      __scheme__  = "https",
+      service     = "newspaper_ai",
+      env         = "prod",
+    },
+  ]
+  metrics_path    = "/metrics"
+  scrape_interval = "60s"
+  scrape_timeout  = "15s"
+  forward_to      = [prometheus.remote_write.grafana_cloud.receiver]
+}
+
+prometheus.remote_write "grafana_cloud" {
+  endpoint {
+    url = env("PROMETHEUS_REMOTE_WRITE_URL")
+
+    basic_auth {
+      username = env("GRAFANA_PROM_USER")
+      password = env("GRAFANA_PROM_API_KEY")
+    }
+  }
+}
